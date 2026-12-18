@@ -265,72 +265,94 @@ $ZFI6130[2016][10] = 27785395; $ZFI6130[2017][10] = 32912490; $ZFI6130[2018][10]
 $ZFI6130[2016][11] = 22024696; $ZFI6130[2017][11] = 26895150; $ZFI6130[2018][11] = 21161680; $ZFI6130[2019][11] = 19201530;
 $ZFI6130[2016][12] = 45994840; $ZFI6130[2017][12] = 56003530; $ZFI6130[2018][12] = 41185170; $ZFI6130[2019][12] = 47531730;
 
-$sql="SELECT
-	WhsCode
-	,Periodo
-	,SUM(CtoVtaCIF) AS CIF
-	,SUM(Total_CLP) AS TOTAL_PESO
-	,SUM(Total_USD) AS TOTAL_DOLAR
-FROM SBO_Imp_Eximben_SAC.[dbo].[VIC_VW_Ventas]
-WHERE 
-	Periodo BETWEEN '2020-01' AND '2500-12'
-GROUP BY WhsCode, Periodo
-ORDER BY Periodo ASC;";
-$rs = odbc_exec( $conn, $sql );
-if ( !$rs){
-	exit( "Error en la consulta SQL" );
+// La vista VIC_VW_Ventas es muy pesada: solo se consultan los años que muestra
+// el informe (anio-4 .. anio), sin paralelismo (MAXDOP 1) para no acaparar el
+// servidor, y el resultado se guarda en cache 1 hora para no repetir la consulta
+// en cada carga de la pagina.
+//
+// CORTE AL DIA: para el mes en curso se trae tambien TOTAL_CORTE, que suma solo
+// hasta el dia de hoy (ej.: 18/12 -> cada diciembre hasta el dia 18), para que
+// el mes y el subtotal se comparen en igualdad de dias. Requiere la columna
+// DocDate en VIC_VW_Ventas (ver sql/2026-12-18_VIC_VW_Ventas_DocDate.sql).
+$dia = (int)date("j");
+$cvMesActual = date("m");
+$cvDesde = ($anio - 4) . '-01';
+$cvHasta = $anio . '-12';
+$cvCacheFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'sisapone_compaVenta_' . date('Ymd') . '.cache';
+$cvCacheTtl = 3600;
+$filas = null;
+if (is_file($cvCacheFile) && (time() - filemtime($cvCacheFile)) < $cvCacheTtl) {
+	$filas = @unserialize(file_get_contents($cvCacheFile));
 }
-while($resultado = odbc_fetch_array($rs)){
-	list($periodoAnio, $periodoMes) = preg_split('[-]', $resultado["Periodo"]);
-	$periodoMes=(string)(int)$periodoMes; //QUITAMOS EL CERO DEL MES ES DECIR 01 queda en 1
-	switch($resultado["WhsCode"]){
-		case 'LOCAL.2':
-				$LOCAL2[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'LOCAL.8':
-				$LOCAL8[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.1010':
-				$ZFI1010[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.1132':
-				$ZFI1132[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.13-1': //GALPON 1
-				break;
-		case 'ZFI.13-2': //GALPON 1
-				break;
-		case 'ZFI.13-6': //GALPON 6
-				break;
-		case 'ZFI.1623': //GALPON 23
-				break;
-		case 'ZFI.17SZ': //GALPON 23
-				break;
-		case 'ZFI.181':
-				$ZFI181[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.184':
-				$ZFI184[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.2002':
-				$ZFI2002[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.2077':
-				$ZFI2077[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.6115':
-				$ZFI6115[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ZFI.6130':
-				$ZFI6130[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
-		case 'ECM.2002':
-        $ECM2002[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
-				break;
+if (!is_array($filas)) {
+	$sql="SELECT
+		WhsCode
+		,Periodo
+		,SUM(Total_CLP) AS TOTAL_PESO
+		,SUM(CASE WHEN RIGHT(Periodo, 2) = '$cvMesActual' AND DAY(DocDate) > $dia THEN 0 ELSE Total_CLP END) AS TOTAL_CORTE
+	FROM SBO_Imp_Eximben_SAC.[dbo].[VIC_VW_Ventas]
+	WHERE
+		Periodo BETWEEN '$cvDesde' AND '$cvHasta'
+	GROUP BY WhsCode, Periodo
+	OPTION (MAXDOP 1);";
+	$rs = odbc_exec( $conn, $sql );
+	if ( !$rs){
+		exit( "Error en la consulta SQL" );
 	}
-	 
+	$filas = array();
+	while($fila = odbc_fetch_array($rs)){
+		$filas[] = $fila;
+	}
+	@file_put_contents($cvCacheFile, serialize($filas), LOCK_EX);
 }
-echo $sql;
+// Bodega SAP => arreglo del informe. Las bodegas que no estan aqui
+// (galpones ZFI.13-1, ZFI.13-2, ZFI.13-6, ZFI.1623, ZFI.17SZ) se ignoran.
+$cvBodegas = array(
+	'LOCAL.2'  => 'LOCAL2',
+	'LOCAL.8'  => 'LOCAL8',
+	'ZFI.1010' => 'ZFI1010',
+	'ZFI.1132' => 'ZFI1132',
+	'ZFI.181'  => 'ZFI181',
+	'ZFI.184'  => 'ZFI184',
+	'ZFI.2002' => 'ZFI2002',
+	'ZFI.2077' => 'ZFI2077',
+	'ZFI.6115' => 'ZFI6115',
+	'ZFI.6130' => 'ZFI6130',
+	'ECM.2002' => 'ECM2002',
+);
+// $cvCorte['ZFI184'][2025] = venta del mes en curso de 2025 hasta el dia de hoy
+$cvCorte = array();
+foreach($filas as $resultado){
+	if (!isset($cvBodegas[$resultado["WhsCode"]])) {
+		continue;
+	}
+	$cvArr = $cvBodegas[$resultado["WhsCode"]];
+	list($periodoAnio, $periodoMes) = explode('-', $resultado["Periodo"]);
+	$periodoAnio = (int)$periodoAnio;
+	$periodoMes = (int)$periodoMes; //QUITAMOS EL CERO DEL MES ES DECIR 01 queda en 1
+	${$cvArr}[$periodoAnio][$periodoMes] = round($resultado["TOTAL_PESO"]);
+	if ($periodoMes == (int)$mes) {
+		$cvCorte[$cvArr][$periodoAnio] = round($resultado["TOTAL_CORTE"]);
+	}
+}
+
+// Rellenar con 0 los años/meses sin datos para evitar "Undefined array key"
+function cvFillZeros(array &$arr, $desde, $hasta) {
+	for ($a = $desde; $a <= $hasta; $a++) {
+		for ($m = 1; $m <= 12; $m++) {
+			if (!isset($arr[$a][$m])) {
+				$arr[$a][$m] = 0;
+			}
+		}
+	}
+}
+// Variacion porcentual segura (evita division por cero)
+function cvPct($actual, $anterior) {
+	return $anterior != 0 ? (($actual - $anterior) / $anterior) * 100 : 0;
+}
+foreach (array('LOCAL2','LOCAL8','ZFI181','ZFI184','ZFI1010','ZFI1132','ZFI2002','ZFI2077','ZFI6115','ZFI6130','ECM2002') as $cvArr) {
+	cvFillZeros($$cvArr, $anio - 5, $anio);
+}
 //TOTALES
 $TOTAL_ZFI181 = array();
 $TOTAL_ZFI184 = array();
@@ -359,9 +381,13 @@ $SUBTOTAL_ECM2002 = array();
 $TOTAL = array();
 //TOTAL DE SUBTOTALES
 $SUBTOTAL = array();
+for ($a = $anio - 5; $a <= $anio; $a++) {
+	$TOTAL[$a] = 0;
+	$SUBTOTAL[$a] = 0;
+}
 
 $hasta = $anio - 5;
-$hasta2 = $anio - 2;
+$hasta2 = $anio - 5; // 6115/6130/LOCAL: 5 años, igual que los demas modulos
 for($ianio = $anio;$ianio > $hasta;$ianio--){
 	$TOTAL_ZFI181[$ianio] = 0;
 	$TOTAL_ZFI184[$ianio] = 0;
@@ -432,6 +458,104 @@ for($imes = 1; $imes <= $mes; $imes++){
 	$SUBTOTAL[$anio-2] = $SUBTOTAL[$anio-2] + $ECM2002[$anio-2][$imes]+$ZFI184[$anio-2][$imes]+$ZFI1010[$anio-2][$imes]+$ZFI1132[$anio-2][$imes]+$ZFI2002[$anio-2][$imes]+$ZFI2077[$anio-2][$imes];
 	$SUBTOTAL[$anio-1] = $SUBTOTAL[$anio-1] + $ECM2002[$anio-1][$imes]+$ZFI184[$anio-1][$imes]+$ZFI1010[$anio-1][$imes]+$ZFI1132[$anio-1][$imes]+$ZFI2002[$anio-1][$imes]+$ZFI2077[$anio-1][$imes];
 	$SUBTOTAL[$anio]   = $SUBTOTAL[$anio]   + $ECM2002[$anio][$imes]  +$ZFI184[$anio][$imes]  +$ZFI1010[$anio][$imes]  +$ZFI1132[$anio][$imes]  +$ZFI2002[$anio][$imes]  +$ZFI2077[$anio][$imes];
+}
+
+// CORTE AL DIA: los TOTALES anuales quedan con el mes completo, pero el mes en
+// curso (fila del mes) y los SUBTOTALES se dejan hasta el mismo dia de hoy en
+// cada año, para comparar en igualdad de dias.
+$cvMesInt = (int)$mes;
+$cvEnSubtotalGeneral = array('ECM2002','ZFI184','ZFI1010','ZFI1132','ZFI2002','ZFI2077');
+foreach ($cvCorte as $cvArr => $cvAnios) {
+	foreach ($cvAnios as $cvAnio => $cvValorCorte) {
+		$cvDif = ${$cvArr}[$cvAnio][$cvMesInt] - $cvValorCorte;
+		$cvSub = 'SUBTOTAL_' . $cvArr;
+		if (isset(${$cvSub}[$cvAnio])) {
+			${$cvSub}[$cvAnio] -= $cvDif;
+		}
+		if (in_array($cvArr, $cvEnSubtotalGeneral) && isset($SUBTOTAL[$cvAnio])) {
+			$SUBTOTAL[$cvAnio] -= $cvDif;
+		}
+		${$cvArr}[$cvAnio][$cvMesInt] = $cvValorCorte;
+	}
+}
+
+// TOTAL GENERAL = todos los modulos del informe: E-Commerce, 184, 1010, 1132, 2002, 2077, 6115 y 6130
+$cvTodos = array('ECM2002','ZFI184','ZFI1010','ZFI1132','ZFI2002','ZFI2077','ZFI6115','ZFI6130');
+$TODOS = array();
+$SUBTOTAL_TODOS = array(); $TOTAL_TODOS = array();
+for ($a = $anio - 4; $a <= $anio; $a++) {
+	for ($m = 1; $m <= 12; $m++) {
+		$TODOS[$a][$m] = 0;
+		foreach ($cvTodos as $cvArr) {
+			$TODOS[$a][$m] += ${$cvArr}[$a][$m];
+		}
+	}
+	$SUBTOTAL_TODOS[$a] = $SUBTOTAL[$a] + $SUBTOTAL_ZFI6115[$a] + $SUBTOTAL_ZFI6130[$a];
+	$TOTAL_TODOS[$a]    = $TOTAL[$a]    + $TOTAL_ZFI6115[$a]    + $TOTAL_ZFI6130[$a];
+}
+
+// Dibuja un bloque de hasta 3 grupos de 5 años (mismo formato que los bloques de arriba).
+// $grupos = array(array('titulo', $mensual[anio][mes], $subtotal[anio], $total[anio]), ...)
+function cvBloque($grupos, $anio) {
+	$b  = '#689DED';
+	$bg = 'background-color:#DCE6F1;';
+	$meses = array(1=>'ENERO','FEBRERO','MARZO','ABRIL','MAYO','JUNIO','JULIO','AGOSTO','SEPTIEMBRE','OCTUBRE','NOVIEMBRE','DICIEMBRE');
+	$n = count($grupos);
+	$fmt = function ($v) { return number_format($v, 0, ',', '.'); };
+	$pct = function ($a, $b) { return number_format(cvPct($a, $b), 0, ',', '.') . '%'; };
+
+	// Titulos
+	echo "<tr>\n    <td>&nbsp;</td>\n";
+	foreach ($grupos as $i => $g) {
+		$der = ($i == $n - 1) ? " border-right: 2px solid $b;" : '';
+		echo "    <td align=\"center\" colspan=\"5\" style=\"border-top: 2px solid $b; border-left: 2px solid $b;$der $bg\">{$g[0]}</td>\n";
+	}
+	echo "  </tr>\n";
+	// Años
+	echo "  <tr>\n    <td>&nbsp;</td>\n";
+	foreach ($grupos as $i => $g) {
+		for ($k = 4; $k >= 0; $k--) {
+			$izq = ($k == 4) ? " border-left: 2px solid $b;" : '';
+			$der = ($k == 0 && $i == $n - 1) ? " border-right: 2px solid $b;" : '';
+			echo "    <td align=\"center\" style=\"$izq$der border-bottom: 2px solid $b; $bg\">VTA, " . (date('y') - $k) . "</td>\n";
+		}
+	}
+	echo "  </tr>\n";
+	// Meses
+	foreach ($meses as $m => $nombreMes) {
+		$top = ($m == 1) ? " border-top: 2px solid $b;" : '';
+		echo "  <tr>\n    <td style=\"$top border-left: 2px solid $b; border-right: 2px solid $b; border-bottom: 2px solid $b; $bg\">$nombreMes</td>\n";
+		foreach ($grupos as $i => $g) {
+			for ($k = 4; $k >= 0; $k--) {
+				$izq = ($k == 4 && $i > 0) ? "2px solid $b" : "1px dotted $b";
+				$der = ($k == 0 && $i == $n - 1) ? " border-right: 2px solid $b;" : '';
+				echo "    <td align=\"right\" style=\"border-left: $izq;$der border-bottom: 1px dotted $b;\">" . $fmt($g[1][$anio - $k][$m]) . "</td>\n";
+			}
+		}
+		echo "  </tr>\n";
+	}
+	// Subtotal / total y sus crecimientos
+	foreach (array(array('SUB TOTAL', 2, 'SUB CRECIMIENTO ANUAL'), array('TOTAL', 3, 'CRECIMIENTO ANUAL')) as $fila) {
+		list($etiqueta, $idx, $etiquetaPct) = $fila;
+		echo "  <tr>\n    <td style=\"border-left: 2px solid $b; border-top: 2px solid $b; border-bottom: 2px solid $b; $bg\">$etiqueta</td>\n";
+		foreach ($grupos as $i => $g) {
+			for ($k = 4; $k >= 0; $k--) {
+				$der = ($k == 0 && $i == $n - 1) ? " border-right: 2px solid $b;" : '';
+				echo "    <td align=\"right\" style=\"border-top: 2px solid $b; border-left: 2px solid $b;$der border-bottom: 2px solid $b; $bg\">" . $fmt($g[$idx][$anio - $k]) . "</td>\n";
+			}
+		}
+		echo "  </tr>\n  <tr>\n    <td colspan=\"2\">$etiquetaPct</td>\n";
+		foreach ($grupos as $i => $g) {
+			if ($i > 0) {
+				echo "    <td></td>\n";
+			}
+			for ($k = 3; $k >= 0; $k--) {
+				$der = ($k == 0) ? " border-right: 2px solid $b;" : '';
+				echo "    <td align=\"right\" style=\"border-left: 2px solid $b;$der border-bottom: 2px solid $b; $bg\">" . $pct($g[$idx][$anio - $k], $g[$idx][$anio - $k - 1]) . "</td>\n";
+			}
+		}
+		echo "  </tr>\n";
+	}
 }
 ?>
 <div id="dialogDescarga" title="Ventas Historicas por Marca">
@@ -768,19 +892,19 @@ for($imes = 1; $imes <= $mes; $imes++){
   <tr>
     <td colspan="2">SUB CRECIMIENTO ANUAL</td>
     <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ECM2002[$anio-2]-$SUBTOTAL_ECM2002[$anio-3])/$SUBTOTAL_ECM2002[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ECM2002[$anio-1]-$SUBTOTAL_ECM2002[$anio-2])/$SUBTOTAL_ECM2002[$anio-2])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ECM2002[$anio-2],$SUBTOTAL_ECM2002[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ECM2002[$anio-1],$SUBTOTAL_ECM2002[$anio-2]),0,',','.')."%"; ?></td>
     <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php  echo number_format(0,0,',','.')."%";?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI184[$anio-3]-$SUBTOTAL_ZFI184[$anio-4])/$SUBTOTAL_ZFI184[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI184[$anio-2]-$SUBTOTAL_ZFI184[$anio-3])/$SUBTOTAL_ZFI184[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI184[$anio-1]-$SUBTOTAL_ZFI184[$anio-2])/$SUBTOTAL_ZFI184[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI184[$anio]-$SUBTOTAL_ZFI184[$anio-1])/$SUBTOTAL_ZFI184[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI184[$anio-3],$SUBTOTAL_ZFI184[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI184[$anio-2],$SUBTOTAL_ZFI184[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI184[$anio-1],$SUBTOTAL_ZFI184[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI184[$anio],$SUBTOTAL_ZFI184[$anio-1]),0,',','.')."%"; ?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1010[$anio-3]-$SUBTOTAL_ZFI1010[$anio-4])/$SUBTOTAL_ZFI1010[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1010[$anio-2]-$SUBTOTAL_ZFI1010[$anio-3])/$SUBTOTAL_ZFI1010[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1010[$anio-1]-$SUBTOTAL_ZFI1010[$anio-2])/$SUBTOTAL_ZFI1010[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1010[$anio]-$SUBTOTAL_ZFI1010[$anio-1])/$SUBTOTAL_ZFI1010[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1010[$anio-3],$SUBTOTAL_ZFI1010[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1010[$anio-2],$SUBTOTAL_ZFI1010[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1010[$anio-1],$SUBTOTAL_ZFI1010[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1010[$anio],$SUBTOTAL_ZFI1010[$anio-1]),0,',','.')."%"; ?></td>
   </tr>
   <tr>
     <td style="border-left: 2px solid #689DED; border-top: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">TOTAL</td>
@@ -802,20 +926,20 @@ for($imes = 1; $imes <= $mes; $imes++){
   </tr>
   <tr>
     <td colspan="2">CRECIMIENTO ANUAL</td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ECM2002[$anio-3]-$TOTAL_ECM2002[$anio-4])/$TOTAL_ECM2002[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ECM2002[$anio-2]-$TOTAL_ECM2002[$anio-3])/$TOTAL_ECM2002[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ECM2002[$anio-1]-$TOTAL_ECM2002[$anio-2])/$TOTAL_ECM2002[$anio-2])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ECM2002[$anio-3],$TOTAL_ECM2002[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ECM2002[$anio-2],$TOTAL_ECM2002[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ECM2002[$anio-1],$TOTAL_ECM2002[$anio-2]),0,',','.')."%"; ?></td>
     <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(0,0,',','.')."%"; ?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI184[$anio-3]-$TOTAL_ZFI184[$anio-4])/$TOTAL_ZFI184[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI184[$anio-2]-$TOTAL_ZFI184[$anio-3])/$TOTAL_ZFI184[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI184[$anio-1]-$TOTAL_ZFI184[$anio-2])/$TOTAL_ZFI184[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI184[$anio]-$TOTAL_ZFI184[$anio-1])/$TOTAL_ZFI184[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI184[$anio-3],$TOTAL_ZFI184[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI184[$anio-2],$TOTAL_ZFI184[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI184[$anio-1],$TOTAL_ZFI184[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI184[$anio],$TOTAL_ZFI184[$anio-1]),0,',','.')."%"; ?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1010[$anio-3]-$TOTAL_ZFI1010[$anio-4])/$TOTAL_ZFI1010[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1010[$anio-2]-$TOTAL_ZFI1010[$anio-3])/$TOTAL_ZFI1010[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1010[$anio-1]-$TOTAL_ZFI1010[$anio-2])/$TOTAL_ZFI1010[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1010[$anio]-$TOTAL_ZFI1010[$anio-1])/$TOTAL_ZFI1010[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1010[$anio-3],$TOTAL_ZFI1010[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1010[$anio-2],$TOTAL_ZFI1010[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1010[$anio-1],$TOTAL_ZFI1010[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1010[$anio],$TOTAL_ZFI1010[$anio-1]),0,',','.')."%"; ?></td>
   </tr>
   <tr>
     <td height="30"></td>
@@ -1095,20 +1219,20 @@ for($imes = 1; $imes <= $mes; $imes++){
   </tr>
   <tr>
     <td colspan="2">SUB CRECIMIENTO ANUAL</td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1132[$anio-3]-$SUBTOTAL_ZFI1132[$anio-4])/$SUBTOTAL_ZFI1132[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1132[$anio-2]-$SUBTOTAL_ZFI1132[$anio-3])/$SUBTOTAL_ZFI1132[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1132[$anio-1]-$SUBTOTAL_ZFI1132[$anio-2])/$SUBTOTAL_ZFI1132[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI1132[$anio]-$SUBTOTAL_ZFI1132[$anio-1])/$SUBTOTAL_ZFI1132[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1132[$anio-3],$SUBTOTAL_ZFI1132[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1132[$anio-2],$SUBTOTAL_ZFI1132[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1132[$anio-1],$SUBTOTAL_ZFI1132[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI1132[$anio],$SUBTOTAL_ZFI1132[$anio-1]),0,',','.')."%"; ?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2002[$anio-3]-$SUBTOTAL_ZFI2002[$anio-4])/$SUBTOTAL_ZFI2002[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2002[$anio-2]-$SUBTOTAL_ZFI2002[$anio-3])/$SUBTOTAL_ZFI2002[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2002[$anio-1]-$SUBTOTAL_ZFI2002[$anio-2])/$SUBTOTAL_ZFI2002[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2002[$anio]-$SUBTOTAL_ZFI2002[$anio-1])/$SUBTOTAL_ZFI2002[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2002[$anio-3],$SUBTOTAL_ZFI2002[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2002[$anio-2],$SUBTOTAL_ZFI2002[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2002[$anio-1],$SUBTOTAL_ZFI2002[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2002[$anio],$SUBTOTAL_ZFI2002[$anio-1]),0,',','.')."%"; ?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2077[$anio-3]-$SUBTOTAL_ZFI2077[$anio-4])/$SUBTOTAL_ZFI2077[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2077[$anio-2]-$SUBTOTAL_ZFI2077[$anio-3])/$SUBTOTAL_ZFI2077[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2077[$anio-1]-$SUBTOTAL_ZFI2077[$anio-2])/$SUBTOTAL_ZFI2077[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI2077[$anio]-$SUBTOTAL_ZFI2077[$anio-1])/$SUBTOTAL_ZFI2077[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2077[$anio-3],$SUBTOTAL_ZFI2077[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2077[$anio-2],$SUBTOTAL_ZFI2077[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2077[$anio-1],$SUBTOTAL_ZFI2077[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($SUBTOTAL_ZFI2077[$anio],$SUBTOTAL_ZFI2077[$anio-1]),0,',','.')."%"; ?></td>
   </tr>
   <tr>
     <td style="border-left: 2px solid #689DED; border-top: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">TOTAL</td>
@@ -1130,20 +1254,20 @@ for($imes = 1; $imes <= $mes; $imes++){
   </tr>
   <tr>
     <td colspan="2">CRECIMIENTO ANUAL</td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1132[$anio-3]-$TOTAL_ZFI1132[$anio-4])/$TOTAL_ZFI1132[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1132[$anio-2]-$TOTAL_ZFI1132[$anio-3])/$TOTAL_ZFI1132[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1132[$anio-1]-$TOTAL_ZFI1132[$anio-2])/$TOTAL_ZFI1132[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI1132[$anio]-$TOTAL_ZFI1132[$anio-1])/$TOTAL_ZFI1132[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1132[$anio-3],$TOTAL_ZFI1132[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1132[$anio-2],$TOTAL_ZFI1132[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1132[$anio-1],$TOTAL_ZFI1132[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI1132[$anio],$TOTAL_ZFI1132[$anio-1]),0,',','.')."%"; ?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2002[$anio-3]-$TOTAL_ZFI2002[$anio-4])/$TOTAL_ZFI2002[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2002[$anio-2]-$TOTAL_ZFI2002[$anio-3])/$TOTAL_ZFI2002[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2002[$anio-1]-$TOTAL_ZFI2002[$anio-2])/$TOTAL_ZFI2002[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2002[$anio]-$TOTAL_ZFI2002[$anio-1])/$TOTAL_ZFI2002[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2002[$anio-3],$TOTAL_ZFI2002[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2002[$anio-2],$TOTAL_ZFI2002[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2002[$anio-1],$TOTAL_ZFI2002[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2002[$anio],$TOTAL_ZFI2002[$anio-1]),0,',','.')."%"; ?></td>
     <td></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2077[$anio-3]-$TOTAL_ZFI2077[$anio-4])/$TOTAL_ZFI2077[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2077[$anio-2]-$TOTAL_ZFI2077[$anio-3])/$TOTAL_ZFI2077[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2077[$anio-1]-$TOTAL_ZFI2077[$anio-2])/$TOTAL_ZFI2077[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI2077[$anio]-$TOTAL_ZFI2077[$anio-1])/$TOTAL_ZFI2077[$anio-1])*100,0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2077[$anio-3],$TOTAL_ZFI2077[$anio-4]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2077[$anio-2],$TOTAL_ZFI2077[$anio-3]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2077[$anio-1],$TOTAL_ZFI2077[$anio-2]),0,',','.')."%"; ?></td>
+    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format(cvPct($TOTAL_ZFI2077[$anio],$TOTAL_ZFI2077[$anio-1]),0,',','.')."%"; ?></td>
   </tr>
   <!--VENTA TOTAL POR AÑOS PERFUMES ZOFRI -->
   
@@ -1165,263 +1289,11 @@ for($imes = 1; $imes <= $mes; $imes++){
     <td height="30"></td>
     <td height="30"></td>
   </tr>
-  <tr>
-    <td>&nbsp;</td>
-    <td align="center" colspan="5" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; background-color:#DCE6F1;">VENTAS TOTAL POR AÑOS PERFUMES ZOFRI</td>
-    <td align="center" colspan="2" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; background-color:#DCE6F1;">MODULO 6115</td>
-    <td align="center" colspan="2" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; background-color:#DCE6F1;">MODULO 6130</td>
-    <td align="center" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; background-color:#DCE6F1; border-right: 2px solid #689DED;">TOT-ZOFRI</td>
-
-  </tr>
-  <tr>
-    <td>&nbsp;</td>
-    <td align="center" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y')-4; ?></td>
-    <td align="center" style="border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y')-3; ?></td>
-    <td align="center" style="border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y')-2; ?></td>
-    <td align="center" style="border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y')-1; ?></td>
-    <td align="center" style="border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y'); ?></td>
-    <td align="center" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y')-1; ?></td>
-    <td align="center" style="border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y'); ?></td>
-    <td align="center" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y')-1; ?></td>
-    <td align="center" style="border-bottom: 2px solid #689DED; background-color:#DCE6F1;">VTA, <?php echo date('y'); ?></td>
-    <td align="center" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1; border-right: 2px solid #689DED;">VTA, <?php echo date('y'); ?></td>
- 
-  </tr>
-  <tr>
-    <td style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">ENERO</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][1]+$ZFI184[$anio-4][1]+$ZFI1010[$anio-4][1]+$ZFI1132[$anio-4][1]+$ZFI2002[$anio-4][1]+$ZFI2077[$anio-4][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][1]+$ZFI184[$anio-3][1]+$ZFI1010[$anio-3][1]+$ZFI1132[$anio-3][1]+$ZFI2002[$anio-3][1]+$ZFI2077[$anio-3][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][1]+$ZFI184[$anio-2][1]+$ZFI1010[$anio-2][1]+$ZFI1132[$anio-2][1]+$ZFI2002[$anio-2][1]+$ZFI2077[$anio-2][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][1]+$ZFI184[$anio-1][1]+$ZFI1010[$anio-1][1]+$ZFI1132[$anio-1][1]+$ZFI2002[$anio-1][1]+$ZFI2077[$anio-1][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][1]+$ZFI184[$anio][1]+$ZFI1010[$anio][1]+$ZFI1132[$anio][1]+$ZFI2002[$anio][1]+$ZFI2077[$anio][1], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][1], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][1]+$ZFI6130[$anio][1], 0, ',', '.'); ?></td>
-
-  </tr>
-  
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">FEBRERO</td>
-   <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][2]+$ZFI184[$anio-4][2]+$ZFI1010[$anio-4][2]+$ZFI1132[$anio-4][2]+$ZFI2002[$anio-4][2]+$ZFI2077[$anio-4][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][2]+$ZFI184[$anio-3][2]+$ZFI1010[$anio-3][2]+$ZFI1132[$anio-3][2]+$ZFI2002[$anio-3][2]+$ZFI2077[$anio-3][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][2]+$ZFI184[$anio-2][2]+$ZFI1010[$anio-2][2]+$ZFI1132[$anio-2][2]+$ZFI2002[$anio-2][2]+$ZFI2077[$anio-2][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][2]+$ZFI184[$anio-1][2]+$ZFI1010[$anio-1][2]+$ZFI1132[$anio-1][2]+$ZFI2002[$anio-1][2]+$ZFI2077[$anio-1][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][2]+$ZFI184[$anio][2]+$ZFI1010[$anio][2]+$ZFI1132[$anio][2]+$ZFI2002[$anio][2]+$ZFI2077[$anio][2], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][2], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][2]+$ZFI6130[$anio][2], 0, ',', '.'); ?></td>
-
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">MARZO</td>
-     <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][3]+$ZFI184[$anio-4][3]+$ZFI1010[$anio-4][3]+$ZFI1132[$anio-4][3]+$ZFI2002[$anio-4][3]+$ZFI2077[$anio-4][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][3]+$ZFI184[$anio-3][3]+$ZFI1010[$anio-3][3]+$ZFI1132[$anio-3][3]+$ZFI2002[$anio-3][3]+$ZFI2077[$anio-3][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][3]+$ZFI184[$anio-2][3]+$ZFI1010[$anio-2][3]+$ZFI1132[$anio-2][3]+$ZFI2002[$anio-2][3]+$ZFI2077[$anio-2][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][3]+$ZFI184[$anio-1][3]+$ZFI1010[$anio-1][3]+$ZFI1132[$anio-1][3]+$ZFI2002[$anio-1][3]+$ZFI2077[$anio-1][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][3]+$ZFI184[$anio][3]+$ZFI1010[$anio][3]+$ZFI1132[$anio][3]+$ZFI2002[$anio][3]+$ZFI2077[$anio][3], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][3], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][3]+$ZFI6130[$anio][3], 0, ',', '.'); ?></td>
-  
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">ABRIL</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][4]+$ZFI184[$anio-4][4]+$ZFI1010[$anio-4][4]+$ZFI1132[$anio-4][4]+$ZFI2002[$anio-4][4]+$ZFI2077[$anio-4][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][4]+$ZFI184[$anio-3][4]+$ZFI1010[$anio-3][4]+$ZFI1132[$anio-3][4]+$ZFI2002[$anio-3][4]+$ZFI2077[$anio-3][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][4]+$ZFI184[$anio-2][4]+$ZFI1010[$anio-2][4]+$ZFI1132[$anio-2][4]+$ZFI2002[$anio-2][4]+$ZFI2077[$anio-2][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][4]+$ZFI184[$anio-1][4]+$ZFI1010[$anio-1][4]+$ZFI1132[$anio-1][4]+$ZFI2002[$anio-1][4]+$ZFI2077[$anio-1][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][4]+$ZFI184[$anio][4]+$ZFI1010[$anio][4]+$ZFI1132[$anio][4]+$ZFI2002[$anio][4]+$ZFI2077[$anio][4], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][4], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][4]+$ZFI6130[$anio][4], 0, ',', '.'); ?></td>
-  
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">MAYO</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][5]+$ZFI184[$anio-4][5]+$ZFI1010[$anio-4][5]+$ZFI1132[$anio-4][5]+$ZFI2002[$anio-4][5]+$ZFI2077[$anio-4][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][5]+$ZFI184[$anio-3][5]+$ZFI1010[$anio-3][5]+$ZFI1132[$anio-3][5]+$ZFI2002[$anio-3][5]+$ZFI2077[$anio-3][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][5]+$ZFI184[$anio-2][5]+$ZFI1010[$anio-2][5]+$ZFI1132[$anio-2][5]+$ZFI2002[$anio-2][5]+$ZFI2077[$anio-2][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][5]+$ZFI184[$anio-1][5]+$ZFI1010[$anio-1][5]+$ZFI1132[$anio-1][5]+$ZFI2002[$anio-1][5]+$ZFI2077[$anio-1][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][5]+$ZFI184[$anio][5]+$ZFI1010[$anio][5]+$ZFI1132[$anio][5]+$ZFI2002[$anio][5]+$ZFI2077[$anio][5], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][5], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][5]+$ZFI6130[$anio][5], 0, ',', '.'); ?></td>
-
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">JUNIO</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][6]+$ZFI184[$anio-4][6]+$ZFI1010[$anio-4][6]+$ZFI1132[$anio-4][6]+$ZFI2002[$anio-4][6]+$ZFI2077[$anio-4][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][6]+$ZFI184[$anio-3][6]+$ZFI1010[$anio-3][6]+$ZFI1132[$anio-3][6]+$ZFI2002[$anio-3][6]+$ZFI2077[$anio-3][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][6]+$ZFI184[$anio-2][6]+$ZFI1010[$anio-2][6]+$ZFI1132[$anio-2][6]+$ZFI2002[$anio-2][6]+$ZFI2077[$anio-2][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][6]+$ZFI184[$anio-1][6]+$ZFI1010[$anio-1][6]+$ZFI1132[$anio-1][6]+$ZFI2002[$anio-1][6]+$ZFI2077[$anio-1][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][6]+$ZFI184[$anio][6]+$ZFI1010[$anio][6]+$ZFI1132[$anio][6]+$ZFI2002[$anio][6]+$ZFI2077[$anio][6], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][6], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][6]+$ZFI6130[$anio][6], 0, ',', '.'); ?></td>
- 
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">JULIO</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][7]+$ZFI184[$anio-4][7]+$ZFI1010[$anio-4][7]+$ZFI1132[$anio-4][7]+$ZFI2002[$anio-4][7]+$ZFI2077[$anio-4][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][7]+$ZFI184[$anio-3][7]+$ZFI1010[$anio-3][7]+$ZFI1132[$anio-3][7]+$ZFI2002[$anio-3][7]+$ZFI2077[$anio-3][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][7]+$ZFI184[$anio-2][7]+$ZFI1010[$anio-2][7]+$ZFI1132[$anio-2][7]+$ZFI2002[$anio-2][7]+$ZFI2077[$anio-2][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][7]+$ZFI184[$anio-1][7]+$ZFI1010[$anio-1][7]+$ZFI1132[$anio-1][7]+$ZFI2002[$anio-1][7]+$ZFI2077[$anio-1][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][7]+$ZFI184[$anio][7]+$ZFI1010[$anio][7]+$ZFI1132[$anio][7]+$ZFI2002[$anio][7]+$ZFI2077[$anio][7], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][7], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][7]+$ZFI6130[$anio][7], 0, ',', '.'); ?></td>
-
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">AGOSTO</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][8]+$ZFI184[$anio-4][8]+$ZFI1010[$anio-4][8]+$ZFI1132[$anio-4][8]+$ZFI2002[$anio-4][8]+$ZFI2077[$anio-4][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][8]+$ZFI184[$anio-3][8]+$ZFI1010[$anio-3][8]+$ZFI1132[$anio-3][8]+$ZFI2002[$anio-3][8]+$ZFI2077[$anio-3][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][8]+$ZFI184[$anio-2][8]+$ZFI1010[$anio-2][8]+$ZFI1132[$anio-2][8]+$ZFI2002[$anio-2][8]+$ZFI2077[$anio-2][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][8]+$ZFI184[$anio-1][8]+$ZFI1010[$anio-1][8]+$ZFI1132[$anio-1][8]+$ZFI2002[$anio-1][8]+$ZFI2077[$anio-1][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][8]+$ZFI184[$anio][8]+$ZFI1010[$anio][8]+$ZFI1132[$anio][8]+$ZFI2002[$anio][8]+$ZFI2077[$anio][8], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][8], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][8]+$ZFI6130[$anio][8], 0, ',', '.'); ?></td>
-
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">SEPTIEMBRE</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][9]+$ZFI184[$anio-4][9]+$ZFI1010[$anio-4][9]+$ZFI1132[$anio-4][9]+$ZFI2002[$anio-4][9]+$ZFI2077[$anio-4][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][9]+$ZFI184[$anio-3][9]+$ZFI1010[$anio-3][9]+$ZFI1132[$anio-3][9]+$ZFI2002[$anio-3][9]+$ZFI2077[$anio-3][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][9]+$ZFI184[$anio-2][9]+$ZFI1010[$anio-2][9]+$ZFI1132[$anio-2][9]+$ZFI2002[$anio-2][9]+$ZFI2077[$anio-2][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][9]+$ZFI184[$anio-1][9]+$ZFI1010[$anio-1][9]+$ZFI1132[$anio-1][9]+$ZFI2002[$anio-1][9]+$ZFI2077[$anio-1][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][9]+$ZFI184[$anio][9]+$ZFI1010[$anio][9]+$ZFI1132[$anio][9]+$ZFI2002[$anio][9]+$ZFI2077[$anio][9], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][9], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][9]+$ZFI6130[$anio][9], 0, ',', '.'); ?></td>
-
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">OCTUBRE</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][10]+$ZFI184[$anio-4][10]+$ZFI1010[$anio-4][10]+$ZFI1132[$anio-4][10]+$ZFI2002[$anio-4][10]+$ZFI2077[$anio-4][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][10]+$ZFI184[$anio-3][10]+$ZFI1010[$anio-3][10]+$ZFI1132[$anio-3][10]+$ZFI2002[$anio-3][10]+$ZFI2077[$anio-3][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][10]+$ZFI184[$anio-2][10]+$ZFI1010[$anio-2][10]+$ZFI1132[$anio-2][10]+$ZFI2002[$anio-2][10]+$ZFI2077[$anio-2][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][10]+$ZFI184[$anio-1][10]+$ZFI1010[$anio-1][10]+$ZFI1132[$anio-1][10]+$ZFI2002[$anio-1][10]+$ZFI2077[$anio-1][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][10]+$ZFI184[$anio][10]+$ZFI1010[$anio][10]+$ZFI1132[$anio][10]+$ZFI2002[$anio][10]+$ZFI2077[$anio][10], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][10], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][10]+$ZFI6130[$anio][10], 0, ',', '.'); ?></td>
-
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">NOVIEMBRE</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][11]+$ZFI184[$anio-4][11]+$ZFI1010[$anio-4][11]+$ZFI1132[$anio-4][11]+$ZFI2002[$anio-4][11]+$ZFI2077[$anio-4][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][11]+$ZFI184[$anio-3][11]+$ZFI1010[$anio-3][11]+$ZFI1132[$anio-3][11]+$ZFI2002[$anio-3][11]+$ZFI2077[$anio-3][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][11]+$ZFI184[$anio-2][11]+$ZFI1010[$anio-2][11]+$ZFI1132[$anio-2][11]+$ZFI2002[$anio-2][11]+$ZFI2077[$anio-2][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][11]+$ZFI184[$anio-1][11]+$ZFI1010[$anio-1][11]+$ZFI1132[$anio-1][11]+$ZFI2002[$anio-1][11]+$ZFI2077[$anio-1][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][11]+$ZFI184[$anio][11]+$ZFI1010[$anio][11]+$ZFI1132[$anio][11]+$ZFI2002[$anio][11]+$ZFI2077[$anio][11], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][11], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][11]+$ZFI6130[$anio][11], 0, ',', '.'); ?></td>
-
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">DICIEMBRE</td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-4][12]+$ZFI184[$anio-4][12]+$ZFI1010[$anio-4][12]+$ZFI1132[$anio-4][12]+$ZFI2002[$anio-4][12]+$ZFI2077[$anio-4][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-3][12]+$ZFI184[$anio-3][12]+$ZFI1010[$anio-3][12]+$ZFI1132[$anio-3][12]+$ZFI2002[$anio-3][12]+$ZFI2077[$anio-3][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-2][12]+$ZFI184[$anio-2][12]+$ZFI1010[$anio-2][12]+$ZFI1132[$anio-2][12]+$ZFI2002[$anio-2][12]+$ZFI2077[$anio-2][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio-1][12]+$ZFI184[$anio-1][12]+$ZFI1010[$anio-1][12]+$ZFI1132[$anio-1][12]+$ZFI2002[$anio-1][12]+$ZFI2077[$anio-1][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ECM2002[$anio][12]+$ZFI184[$anio][12]+$ZFI1010[$anio][12]+$ZFI1132[$anio][12]+$ZFI2002[$anio][12]+$ZFI2077[$anio][12], 0, ',', '.'); ?></td>
-    <!-- -->
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio-1][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6115[$anio][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio-1][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 1px dotted #689DED; border-bottom: 1px dotted #689DED;"><?php echo number_format($ZFI6130[$anio][12], 0, ',', '.'); ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 1px dotted #689DED; border-right: 2px solid #689DED;"><?php echo number_format($ZFI6115[$anio][12]+$ZFI6130[$anio][12], 0, ',', '.'); ?></td>
- 
-  </tr>
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">SUB TOTAL </td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL[$anio-4],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL[$anio-3],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL[$anio-2],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL[$anio-1],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL[$anio],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL_ZFI6115[$anio-1],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL_ZFI6115[$anio],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL_ZFI6130[$anio-1],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($SUBTOTAL_ZFI6130[$anio],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1; border-right: 2px solid #689DED;"><?php echo number_format($SUBTOTAL_ZFI6130[$anio]+$TOTAL_ZFI6115[$anio],0,',','.'); ?></td>
-  
-  </tr>
-  <tr>
-    <td colspan="2">SUB CRECIMIENTO ANUAL</td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL[$anio-3]-$SUBTOTAL[$anio-4])/$SUBTOTAL[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL[$anio-2]-$SUBTOTAL[$anio-3])/$SUBTOTAL[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL[$anio-1]-$SUBTOTAL[$anio-2])/$SUBTOTAL[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL[$anio]-$SUBTOTAL[$anio-1])/$SUBTOTAL[$anio-1])*100,0,',','.')."%"; ?></td>
-    <td></td>
-    <td align="right" style="border-left: 2px solid #689DED;  border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI6115[$anio]-$SUBTOTAL_ZFI6115[$anio-1])/$SUBTOTAL_ZFI6115[$anio-1])*100,0,',','.')."%"; ?></td>
-    <td></td>
-    <td align="right" style="border-left: 2px solid #689DED;  border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($SUBTOTAL_ZFI6130[$anio]-$SUBTOTAL_ZFI6130[$anio-1])/$SUBTOTAL_ZFI6130[$anio-1])*100,0,',','.')."%"; ?></td>
-    <td></td>
-    
-  </tr>
-  
-  <tr>
-    <td style="border-left: 2px solid #689DED; border-top: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;">TOTAL</td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL[$anio-4],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL[$anio-3],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL[$anio-2],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL[$anio-1],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL[$anio],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL_ZFI6115[$anio-1],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL_ZFI6115[$anio],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL_ZFI6130[$anio-1],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format($TOTAL_ZFI6130[$anio],0,',','.'); ?></td>
-    <td align="right" style="border-top: 2px solid #689DED; border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1; border-right: 2px solid #689DED;"><?php echo number_format($TOTAL_ZFI6130[$anio]+$TOTAL_ZFI6115[$anio],0,',','.'); ?></td>
-
-  </tr>
-  <tr>
-    <td colspan="2">CRECIMIENTO ANUAL</td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL[$anio-3]-$TOTAL[$anio-4])/$TOTAL[$anio-4])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL[$anio-2]-$TOTAL[$anio-3])/$TOTAL[$anio-3])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL[$anio-1]-$TOTAL[$anio-2])/$TOTAL[$anio-2])*100,0,',','.')."%"; ?></td>
-    <td align="right" style="border-left: 2px solid #689DED; border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL[$anio]-$TOTAL[$anio-1])/$TOTAL[$anio-1])*100,0,',','.')."%"; ?></td>
-    <td></td>
-    <td align="right" style="border-left: 2px solid #689DED;  border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI6115[$anio]-$TOTAL_ZFI6115[$anio-1])/$TOTAL_ZFI6115[$anio-1])*100,0,',','.')."%"; ?></td>
-    <td></td>
-    <td align="right" style="border-left: 2px solid #689DED;  border-right: 2px solid #689DED; border-bottom: 2px solid #689DED; background-color:#DCE6F1;"><?php echo number_format((($TOTAL_ZFI6130[$anio]-$TOTAL_ZFI6130[$anio-1])/$TOTAL_ZFI6130[$anio-1])*100,0,',','.')."%"; ?></td>
-    <td></td>
-    <td></td>
- 
-  </tr> 
+<?php
+cvBloque(array(
+	array('MODULO 6115',   $ZFI6115, $SUBTOTAL_ZFI6115, $TOTAL_ZFI6115),
+	array('MODULO 6130',   $ZFI6130, $SUBTOTAL_ZFI6130, $TOTAL_ZFI6130),
+	array('TOTAL GENERAL', $TODOS,   $SUBTOTAL_TODOS,   $TOTAL_TODOS),
+), $anio);
+?>
 </table>
