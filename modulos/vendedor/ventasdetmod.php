@@ -241,7 +241,6 @@ SELECT
 ";
 
 
-echo $sql;
 
 	
 
@@ -298,39 +297,6 @@ echo $sql;
 							} 
 				?>
 				
-                </tbody>
-                <tbody>		
-					<tr style=" border-top:2px double #B5B5B5;">
-						<td><strong>TOTALES</strong></td>
-						
-						
-						<td><strong><?php echo number_format($TotalUnidadesHoy, 0, '', '.'); ?></strong></td>
-						<td><strong><?php echo number_format($TotalCLPHoy, 0, '', '.'); ?></strong></td>
-						<td><strong><?php
-						if($TotalUnidadesHoy ==0)
-						echo number_format(0, 0, ',', '.');
-						else
-						echo number_format($TotalCLPHoy/$TotalUnidadesHoy, 0, ',', '.'); ?></strong></td>
-						<td><strong><?php echo number_format($TotalUSDHoy, 2, ',', '.'); ?></strong></td>
-						<td><strong><?php echo number_format($TotalCIFHoy, 2, ',', '.'); ?></strong></td>
-						
-						
-					
-					</tr>
-                </tbody>
-				<tr>
-				<td></td>
-				
-				
-				<td></td>
-				<td></td>
-				<td></td>
-				<td></td>
-				
-				<td></td>
-				
-				</tr>
-				<tbody>
 				
 				<?php
 				/* PARA LOS MODULOS 6115 6130*/
@@ -357,10 +323,10 @@ echo $sql;
 										
 									
 										
-										$TotalUnidadesHoy2 = $TotalUnidadesHoy2 + $resultado3["Cantidad"];
-										$TotalCLPHoy2 = $TotalCLPHoy2 + $resultado3["TotalCLP"];
-										$TotalUSDHoy2 = $TotalUSDHoy2 + $resultado3["TotalUSD"];
-										$TotalCIFHoy2 = $TotalCIFHoy2 + $resultado3["TotalCIF"];
+										$TotalUnidadesHoy = $TotalUnidadesHoy + $resultado3["Cantidad"];
+										$TotalCLPHoy = $TotalCLPHoy + $resultado3["TotalCLP"];
+										$TotalUSDHoy = $TotalUSDHoy + $resultado3["TotalUSD"];
+										$TotalCIFHoy = $TotalCIFHoy + $resultado3["TotalCIF"];
 										
 										
 											
@@ -372,15 +338,15 @@ echo $sql;
 					<tr style=" border-top:2px double #B5B5B5;">
 						<td><strong>TOTALES</strong></td>
 						
-						<td><strong><?php echo number_format($TotalUnidadesHoy2, 0, '', '.'); ?></strong></td>
-						<td><strong><?php echo number_format($TotalCLPHoy2, 0, '', '.'); ?></strong></td>
+						<td><strong><?php echo number_format($TotalUnidadesHoy, 0, '', '.'); ?></strong></td>
+						<td><strong><?php echo number_format($TotalCLPHoy, 0, '', '.'); ?></strong></td>
 						<td><strong><?php
-                        if($TotalUnidadesHoy2 ==0)
+                        if($TotalUnidadesHoy ==0)
 						echo number_format(0, 0, ',', '.');
 						else
-						echo number_format($TotalCLPHoy2/$TotalUnidadesHoy2, 0, ',', '.'); ?></strong></td>
-						<td><strong><?php echo number_format($TotalUSDHoy2, 2, ',', '.'); ?></strong></td>
-						<td><strong><?php echo number_format($TotalCIFHoy2, 2, ',', '.'); ?></strong></td>
+						echo number_format($TotalCLPHoy/$TotalUnidadesHoy, 0, ',', '.'); ?></strong></td>
+						<td><strong><?php echo number_format($TotalUSDHoy, 2, ',', '.'); ?></strong></td>
+						<td><strong><?php echo number_format($TotalCIFHoy, 2, ',', '.'); ?></strong></td>
 						
 					
 					</tr>
